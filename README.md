@@ -112,6 +112,29 @@ answers 5xx or 429. The last PATCH, after the program exits or on
 `den delete`, has phase `Exited` and goes out right away; den waits at most
 1 s for it before exiting. A spec read from a file reports nothing.
 
+Programs such as Claude Code tell their terminal what they are doing with
+[OSC 7501](https://www.superlogical.com/rex/docs/build/program-status): idle,
+working, done, blocked on the user, or failed. den is the terminal of its
+program, so den keeps these records and shows them in `status.programStatus`,
+which den PATCHes like the rest of the status (`[]` when there are none, so
+the merge patch removes records that are gone). Whoever reads the Den's status
+sees whether its program needs you, with or without a client attached:
+
+    $ den get -o json | jq .status.programStatus
+    [
+      {"state": "blocked", "kind": "permission", "app": "claude-code", "msg": "Run make test?"}
+    ]
+
+Each record has `state` and, when the program sent them, `id` (absent for the
+program itself), `kind` (with `blocked`: `permission`, `question` or
+`auth`), `progress` (0-100), `app`, `title` and `msg` (decoded text).
+`working` and `blocked` records go when the program exits or the shell draws
+its next prompt (OSC 133). `done` and `error` records stay until someone
+types into the den from an attached client: then they have been seen. A
+full reset (`ESC c`) removes them all. den keeps at most 64 records, dropping
+the one updated longest ago, and answers the program's `OSC 7501 ; ?`
+itself.
+
 den also holds a `coordination.k8s.io/v1` Lease named after the Den, so the
 server can tell a quiet den from a dead one. It first asks the server whether
 it serves Leases (`GET /apis/coordination.k8s.io/v1` on the spec URL's host

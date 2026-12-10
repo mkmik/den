@@ -702,5 +702,6 @@ test {
     _ = @import("queries.zig");
     _ = @import("server.zig");
     _ = @import("handoff.zig");
+    _ = @import("program_status.zig");
     _ = @import("e2e_test.zig");
 }

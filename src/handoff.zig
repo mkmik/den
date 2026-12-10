@@ -28,6 +28,7 @@
 const std = @import("std");
 const c = std.c;
 const sys = @import("sys.zig");
+const program_status = @import("program_status.zig");
 
 /// The state format this den writes. Bump it when a new den could not
 /// read what an old den wrote, and keep reading older formats.
@@ -87,6 +88,7 @@ pub const Header = struct {
     exit_at: ?i64 = null,
     /// Wall clock ns.
     last_output: ?i64 = null,
+    program_status: []const program_status.Record = &.{},
     clients: []const Client = &.{},
 };
 

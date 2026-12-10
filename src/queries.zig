@@ -192,12 +192,13 @@ fn isStringQuery(body: []const u8) bool {
     if (body.len < 2) return false;
     const s = body[1..];
     switch (body[0]) {
-        // OSC 4/5 palette, 10-19 dynamic colors, 52 clipboard: "?" asks.
+        // OSC 4/5 palette, 10-19 dynamic colors, 52 clipboard, 7501
+        // program status: "?" asks.
         ']' => {
             var it = std.mem.splitScalar(u8, s, ';');
             const ps = std.fmt.parseInt(u16, it.first(), 10) catch return false;
             switch (ps) {
-                4, 5, 10...19, 52 => {},
+                4, 5, 10...19, 52, 7501 => {},
                 else => return false,
             }
             while (it.next()) |field| if (std.mem.eql(u8, field, "?")) return true;
@@ -249,6 +250,7 @@ test "queries are removed" {
     try expectFiltered("ab", "a\x1b]10;?\x1b\\b");
     try expectFiltered("ab", "a\x1b]4;1;?\x1b\\b");
     try expectFiltered("ab", "a\x1b]52;c;?\x07b");
+    try expectFiltered("ab", "a\x1b]7501;?\x1b\\b");
     try expectFiltered("ab", "a\x1bP$qm\x1b\\b");
     try expectFiltered("ab", "a\x1bP+q544e\x1b\\b");
     try expectFiltered("ab", "a\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\b");
@@ -266,6 +268,7 @@ test "everything else passes through unchanged" {
         "\x1b]11;#102030\x07", // set background
         "\x1b]2;what?\x07\x1b]2;?\x1b\\", // titles, even "?"
         "\x1b]52;c;aGVsbG8=\x07", // clipboard write
+        "\x1b]7501;state=done:app=x\x1b\\", // program status report
         "\x1bPq#0;2;0;0;0#0!10~\x1b\\", // sixel
         "\x1b_Ga=T,f=100;AAAA\x1b\\", // kitty graphics draw
         "\x1b(B\x1b7\x1b8\x1bM", // charset, save/restore cursor, reverse index
