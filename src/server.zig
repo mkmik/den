@@ -9,6 +9,7 @@ const queries = @import("queries.zig");
 const sys = @import("sys.zig");
 const fetch = @import("fetch.zig");
 const handoff = @import("handoff.zig");
+const program_status = @import("program_status.zig");
 
 const c = std.c;
 const fd_t = c.fd_t;
@@ -393,6 +394,8 @@ pub const Server = struct {
     /// a good moment (see `quiet`), until `upgrade_deadline` (monotonic ns).
     upgrade_path: ?[:0]u8 = null,
     upgrade_deadline: i96 = 0,
+    /// What the program says it is doing (OSC 7501), for status.programStatus.
+    program: program_status.Records = .{},
 
     pub fn run(s: *Server) !void {
         try handleSignals();
@@ -425,6 +428,7 @@ pub const Server = struct {
             .alternate = h.alternate,
             .exit_code = h.exit_code,
         };
+        try s.program.restore(s.gpa, h.program_status);
         if (h.live) {
             try s.initTerminal(st.snapshot);
             if (h.fg) |v| s.term.colors.foreground.default = .{ .r = v[0], .g = v[1], .b = v[2] };
@@ -494,6 +498,8 @@ pub const Server = struct {
         s.stream.handler.effects.device_attributes = &deviceAttributes;
         s.stream.handler.effects.color_scheme = &colorScheme;
         s.stream.handler.effects.size = &sizeReport;
+        s.stream.handler.effects.program_status = &programStatus;
+        s.stream.handler.effects.semantic_prompt = &semanticPrompt;
         s.live = true;
     }
 
@@ -546,6 +552,7 @@ pub const Server = struct {
         s.shown.deinit(s.gpa);
         s.gpa.free(s.state.title);
         s.gpa.free(s.state.cwd);
+        s.program.deinit(s.gpa);
     }
 
     fn freeTerminal(s: *Server) void {
@@ -809,6 +816,7 @@ pub const Server = struct {
                 .exit_code = s.state.exit_code,
                 .exit_at = if (s.exit_at) |t| @intCast(t) else null,
                 .last_output = if (s.last_output) |t| @intCast(t) else null,
+                .program_status = s.program.items.items,
                 .clients = clients.items,
             },
             .snapshot = if (s.live) try snapshot.encode(a, &s.term, .handoff) else "",
@@ -845,6 +853,7 @@ pub const Server = struct {
                 const keep = spec.parseDuration(s.den.spec.history.keepAfterExit) catch std.time.ns_per_day;
                 s.exit_at = s.now() + keep;
                 log.info("program exited code={d}", .{code});
+                s.program.drop(s.gpa, &.{ .working, .blocked });
                 try s.broadcastEvent(.{ .phase = "Exited", .exitCode = code });
                 if (keep > 0) s.freeze();
             }
@@ -934,6 +943,18 @@ pub const Server = struct {
         if (s.master < 0) return;
         s.pty_in.appendSlice(s.gpa, data) catch return;
         s.writePty();
+    }
+
+    fn programStatus(h: *vt.TerminalStream.Handler, rep: vt.osc.program_status.Report) void {
+        const s = fromHandler(h);
+        s.program.report(s.gpa, rep) catch |err| log.warn("program status: {s}", .{@errorName(err)});
+    }
+
+    /// A new shell prompt: whatever was working or blocked is over.
+    fn semanticPrompt(h: *vt.TerminalStream.Handler, ev: vt.SemanticPrompt) void {
+        if (ev.kind != .prompt_start or ev.prompt_kind != .primary) return;
+        const s = fromHandler(h);
+        s.program.drop(s.gpa, &.{ .working, .blocked });
     }
 
     fn deviceAttributes(_: *vt.TerminalStream.Handler) vt.device_attributes.Attributes {
@@ -1028,11 +1049,14 @@ pub const Server = struct {
             .input => if ((cl.rw or !cl.attached) and s.master >= 0) {
                 // Typing marks the client the user is at: its size wins. A
                 // focus-out report (mode 1004) is the user leaving, so not that.
+                const focus = std.mem.eql(u8, f.payload, "\x1b[O") or std.mem.eql(u8, f.payload, "\x1b[I");
                 if (cl.attached and cl.seq + 1 != s.next_seq and !std.mem.eql(u8, f.payload, "\x1b[O")) {
                     cl.seq = s.next_seq;
                     s.next_seq += 1;
                     try s.applySize();
                 }
+                // The user is back: what was done or failed has been seen.
+                if (cl.attached and !focus) s.program.drop(s.gpa, &.{ .done, .@"error" });
                 try s.pty_in.appendSlice(s.gpa, f.payload);
                 s.writePty();
             },
@@ -1157,6 +1181,8 @@ pub const Server = struct {
     /// The uid makes the backend refuse it (409) once the Den it names has
     /// been deleted, even if one with the same name was created since.
     fn statusJson(s: *Server, patch: bool) ![]u8 {
+        var arena: std.heap.ArenaAllocator = .init(s.gpa);
+        defer arena.deinit();
         var host_buf: [256]u8 = undefined;
         const host = hostnameBuf(&host_buf);
         var time_buf: [20]u8 = undefined;
@@ -1179,6 +1205,7 @@ pub const Server = struct {
             .observedGeneration = if (s.den.metadata.generation != 0) s.den.metadata.generation else null,
             .source = if (s.source_url.len > 0) .{ .url = s.source_url, .unixSocket = s.unix_socket } else null,
             .denVersion = s.version,
+            .programStatus = try s.program.view(arena.allocator()),
         };
         if (patch) {
             const uid = s.den.metadata.uid;

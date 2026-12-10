@@ -1,6 +1,7 @@
 //! The Den resource (den.mkm.pub/v1alpha1, kind Den).
 
 const std = @import("std");
+const program_status = @import("program_status.zig");
 
 pub const Den = struct {
     apiVersion: []const u8 = "den.mkm.pub/v1alpha1",
@@ -68,6 +69,10 @@ pub const Status = struct {
     /// server (e.g. dennet) that runs it: `den get -o json`, then
     /// .status.source.
     source: ?Source = null,
+    /// What the program says it is doing (OSC 7501): idle, working, done,
+    /// blocked or error, per record. Always there, [] when there are none,
+    /// so a JSON merge patch of the status removes records that are gone.
+    programStatus: []const program_status.Record = &.{},
 };
 
 /// The -f and --unix-socket den was started with, as given.
@@ -120,7 +125,7 @@ test withStatus {
     const json = try withStatus(gpa, v.value, .{ .phase = "Running", .pid = 7, .host = "h", .socket = "/s", .log = "/l", .clients = 0, .screen = "main", .title = "", .cwd = "/" });
     defer gpa.free(json);
     try std.testing.expectEqualStrings(
-        \\{"kind":"Den","metadata":{"name":"x","labels":{"a":"b"}},"status":{"phase":"Running","pid":7,"host":"h","socket":"/s","log":"/l","clients":0,"screen":"main","title":"","cwd":"/"}}
+        \\{"kind":"Den","metadata":{"name":"x","labels":{"a":"b"}},"status":{"phase":"Running","pid":7,"host":"h","socket":"/s","log":"/l","clients":0,"screen":"main","title":"","cwd":"/","programStatus":[]}}
     , json);
 }
 

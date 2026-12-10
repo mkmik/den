@@ -392,6 +392,79 @@ test "den answers terminal queries and clients never see them" {
         try testing.expect(std.mem.indexOf(u8, shown.items, q) == null);
 }
 
+// Programs report what they are doing with OSC 7501. den answers the
+// support query itself and keeps the records in status.programStatus, so
+// whoever reads the status sees them without attaching. Typing marks done
+// records as seen; the program exiting ends working ones.
+test "den keeps program status records in its status" {
+    var dir_buf: [64]u8 = undefined;
+    const runtime = try std.fmt.bufPrint(&dir_buf, "/tmp/den-test-p{d}", .{std.c.getpid()});
+    try sys.mkdirAll(runtime);
+    defer std.Io.Dir.cwd().deleteTree(testing.io, runtime) catch {};
+    const script =
+        \\ask() { stty -icanon -echo min 0 time 10; printf "$1" >/dev/tty
+        \\  r=$(dd bs=256 count=1 2>/dev/null); stty icanon echo; printf '%s' "$r" | tr -d '\033'; }
+        \\echo "reply=[$(ask '\033]7501;?\033\\')]"
+        \\printf '\033]7501;state=done:app=t:msg=SGk=\033\\\033]7501;state=working:id=w\033\\'
+        \\read x
+        \\printf '\033]7501;state=done:id=d\033\\'
+        \\read x
+    ;
+    try spawnDen(runtime, "reporter", &.{ "/bin/sh", "-c", script }, "1h");
+    const sock = try std.fmt.allocPrint(gpa, "{s}/den/test/reporter.sock", .{runtime});
+    defer gpa.free(sock);
+    defer if (sys.connectUnix(sock)) |fd| {
+        var k: Conn = .{ .fd = fd };
+        defer k.close();
+        k.send(.shutdown, &.{}) catch {};
+        while (true) _ = k.next() catch break;
+    } else |_| {};
+
+    const h = try waitHistory(sock, "reply=[");
+    defer gpa.free(h);
+    try testing.expect(std.mem.indexOf(u8, h, "reply=[]7501;?:states=idle,working,done,blocked,error") != null);
+    try waitProgramStatus(sock,
+        \\[{"state":"done","app":"t","msg":"Hi"},{"id":"w","state":"working","app":"t"}]
+    );
+
+    // The user types: what was done has been seen.
+    var conn = try Conn.open(sock);
+    defer conn.close();
+    try conn.attach(80, 24);
+    try conn.send(.input, &.{"go\r"});
+    try waitProgramStatus(sock,
+        \\[{"id":"w","state":"working"},{"id":"d","state":"done"}]
+    );
+    // Focus in is not typing. The program exits: working is over, done
+    // stays to be seen.
+    try conn.send(.input, &.{"\x1b[I"});
+    try conn.send(.signal, &.{&.{@backingInt(std.c.SIG.TERM)}});
+    try waitProgramStatus(sock,
+        \\[{"id":"d","state":"done"}]
+    );
+}
+
+/// Poll status until status.programStatus, as JSON, is `want`.
+fn waitProgramStatus(sock: []const u8, want: []const u8) !void {
+    var last: []u8 = &.{};
+    defer gpa.free(last);
+    for (0..250) |_| {
+        var st = try Conn.open(sock);
+        defer st.close();
+        try st.send(.status, &.{});
+        const f = try st.next();
+        const res = try std.json.parseFromSlice(std.json.Value, gpa, f.payload, .{});
+        defer res.deinit();
+        const v = res.value.object.get("status").?.object.get("programStatus") orelse .null;
+        gpa.free(last);
+        last = try std.json.Stringify.valueAlloc(gpa, v, .{});
+        if (std.mem.eql(u8, last, want)) return;
+        sys.sleepMs(20);
+    }
+    std.debug.print("programStatus: {s}\n", .{last});
+    return error.NeverAppeared;
+}
+
 /// Poll history until it contains `needle`; caller frees.
 fn waitHistory(sock: []const u8, needle: []const u8) ![]u8 {
     for (0..250) |_| {
@@ -665,7 +738,7 @@ test "a den read from a URL PATCHes its status there" {
     try testing.expectEqual(0, b.applies.items.len);
     try testing.expect(std.mem.startsWith(u8, b.patches.items, "{\"metadata\":{\"uid\":\"u1\"},\"status\":{\"phase\":\"Running\""));
     try testing.expect(std.mem.indexOf(u8, b.patches.items, "\"status\":{\"phase\":\"Exited\",\"exitCode\":7,") != null);
-    const source = try std.fmt.allocPrint(gpa, "\"observedGeneration\":3,\"source\":{{\"url\":\"{s}\"}}}}}}\n", .{url});
+    const source = try std.fmt.allocPrint(gpa, "\"observedGeneration\":3,\"source\":{{\"url\":\"{s}\"}},\"programStatus\":[]}}}}\n", .{url});
     defer gpa.free(source);
     try testing.expect(std.mem.indexOf(u8, b.patches.items, source) != null);
 }
