@@ -99,9 +99,14 @@ pub const Records = struct {
         try rs.items.append(gpa, rec);
     }
 
-    /// Remove the records in any of `states`. `working` and `blocked` go
-    /// when the program exits or a new shell prompt starts; `done` and
-    /// `error` once the user is back and types.
+    /// The states whose records go when the program exits or a new shell
+    /// prompt starts: the spec drops working and blocked, and lets idle go
+    /// too, as Rex does, since nothing is left at rest.
+    pub const over: []const State = &.{ .working, .blocked, .idle };
+
+    /// Remove the records in any of `states`: `over` when the program
+    /// exits or a new shell prompt starts; `done` and `error` once the user
+    /// is back and types.
     pub fn drop(rs: *Records, gpa: std.mem.Allocator, states: []const State) void {
         var i: usize = 0;
         while (i < rs.items.items.len) {
@@ -222,8 +227,9 @@ test "a full reset clears; drop removes states; the oldest goes over the cap" {
     try expectJson(&rs, "[]");
 
     try feed(&rs, "\x1b]7501;state=done:id=a\x1b\\\x1b]7501;state=working:id=b\x1b\\" ++
-        "\x1b]7501;state=error:id=c\x1b\\\x1b]7501;state=blocked:id=d\x1b\\");
-    rs.drop(testing.allocator, &.{ .working, .blocked });
+        "\x1b]7501;state=error:id=c\x1b\\\x1b]7501;state=blocked:id=d\x1b\\" ++
+        "\x1b]7501;state=idle:id=e\x1b\\");
+    rs.drop(testing.allocator, Records.over);
     try expectJson(&rs,
         \\[{"id":"a","state":"done"},{"id":"c","state":"error"}]
     );
