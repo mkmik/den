@@ -853,7 +853,7 @@ pub const Server = struct {
                 const keep = spec.parseDuration(s.den.spec.history.keepAfterExit) catch std.time.ns_per_day;
                 s.exit_at = s.now() + keep;
                 log.info("program exited code={d}", .{code});
-                s.program.drop(s.gpa, &.{ .working, .blocked });
+                s.program.drop(s.gpa, program_status.Records.over);
                 try s.broadcastEvent(.{ .phase = "Exited", .exitCode = code });
                 if (keep > 0) s.freeze();
             }
@@ -950,11 +950,11 @@ pub const Server = struct {
         s.program.report(s.gpa, rep) catch |err| log.warn("program status: {s}", .{@errorName(err)});
     }
 
-    /// A new shell prompt: whatever was working or blocked is over.
+    /// A new shell prompt: whatever was working, blocked or idle is over.
     fn semanticPrompt(h: *vt.TerminalStream.Handler, ev: vt.SemanticPrompt) void {
         if (ev.kind != .prompt_start or ev.prompt_kind != .primary) return;
         const s = fromHandler(h);
-        s.program.drop(s.gpa, &.{ .working, .blocked });
+        s.program.drop(s.gpa, program_status.Records.over);
     }
 
     fn deviceAttributes(_: *vt.TerminalStream.Handler) vt.device_attributes.Attributes {

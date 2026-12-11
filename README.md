@@ -128,8 +128,8 @@ sees whether its program needs you, with or without a client attached:
 Each record has `state` and, when the program sent them, `id` (absent for the
 program itself), `kind` (with `blocked`: `permission`, `question` or
 `auth`), `progress` (0-100), `app`, `title` and `msg` (decoded text).
-`working` and `blocked` records go when the program exits or the shell draws
-its next prompt (OSC 133). `done` and `error` records stay until someone
+`working`, `blocked` and `idle` records go when the program exits or the
+shell draws its next prompt (OSC 133). `done` and `error` records stay until someone
 types into the den from an attached client: then they have been seen. A
 full reset (`ESC c`) removes them all. den keeps at most 64 records, dropping
 the one updated longest ago, and answers the program's `OSC 7501 ; ?`
