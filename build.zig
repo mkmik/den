@@ -12,7 +12,10 @@ pub fn build(b: *std.Build) void {
         .@"emit-macos-app" = false,
     });
     const vt = ghostty.module("ghostty-vt");
-    const version = @import("build.zig.zon").version;
+    // Local builds carry the git revision, e.g. 0.0.0-dev.3af1a9f (or
+    // 3af1a9f-dirty with uncommitted changes); pass -Dversion=1.2.3 for a release.
+    const version = b.option([]const u8, "version", "Version to report") orelse
+        b.fmt("{s}-dev.{s}", .{ @import("build.zig.zon").version, gitRev(b) });
 
     const exe_opts = b.addOptions();
     exe_opts.addOption([]const u8, "version", version);
@@ -47,4 +50,11 @@ pub fn build(b: *std.Build) void {
         },
     }) });
     b.step("test", "Run tests").dependOn(&b.addRunArtifact(tests).step);
+}
+
+/// The short git revision, or "unknown" outside a git checkout.
+fn gitRev(b: *std.Build) []const u8 {
+    var code: u8 = undefined;
+    const out = b.runAllowFail(&.{ "git", "describe", "--always", "--dirty", "--exclude=*" }, &code, .ignore) catch return "unknown";
+    return std.mem.trim(u8, out, "\n");
 }
