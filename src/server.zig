@@ -156,7 +156,7 @@ const Pusher = struct {
             log.warn("PATCH {s}: HTTP {d} {s}", .{ p.url, @backingInt(status), status.phrase() orelse "" });
             // The Den is gone or was replaced: stop vouching for it.
             if (status == .not_found or status == .conflict) if (p.leaser) |l| l.stop();
-            return status.class() == .client_error and status != .too_many_requests;
+            return final(status);
         };
         return true;
     }
@@ -169,6 +169,18 @@ fn spawnThread(comptime f: anytype, args: anytype) !std.Thread {
     sys.blockSignals();
     defer sys.unblockSignals();
     return std.Thread.spawn(.{}, f, args);
+}
+
+/// Whether an HTTP error answer will be the same on a retry: a 4xx, but for
+/// 429 (too many requests), which asks for one.
+fn final(status: std.http.Status) bool {
+    return status.class() == .client_error and status != .too_many_requests;
+}
+
+test final {
+    try std.testing.expect(final(.method_not_allowed));
+    try std.testing.expect(!final(.too_many_requests));
+    try std.testing.expect(!final(.gateway_timeout));
 }
 
 /// Holds a coordination.k8s.io/v1 Lease named after the Den, so the API
@@ -229,7 +241,10 @@ const Leaser = struct {
                 },
                 .retry => false,
             };
-            if (served) l.renew(&client, acquired);
+            if (served and !l.renew(&client, acquired)) {
+                l.mutex.lockUncancelable(l.io);
+                return;
+            }
             l.mutex.lockUncancelable(l.io);
             const next: std.Io.Timeout = .{ .duration = .{ .raw = .fromNanoseconds(renew_every), .clock = .awake } };
             const until = next.toDeadline(l.io);
@@ -244,7 +259,7 @@ const Leaser = struct {
         defer arena.deinit();
         var status: std.http.Status = .ok;
         const body = fetch.get(client, arena.allocator(), l.discovery_url, l.unix_socket, &status) catch |err| {
-            if (err == error.HttpStatus and status.class() == .client_error and status != .too_many_requests) {
+            if (err == error.HttpStatus and final(status)) {
                 log.info("no Lease: GET {s}: HTTP {d}", .{ l.discovery_url, @backingInt(status) });
                 return .no;
             }
@@ -256,7 +271,9 @@ const Leaser = struct {
         return .no;
     }
 
-    fn renew(l: *Leaser, client: *std.http.Client, acquired: []const u8) void {
+    /// False when the server refused the Lease for good (a 4xx, such as
+    /// 405 from a server whose Leases are read-only): stop renewing it.
+    fn renew(l: *Leaser, client: *std.http.Client, acquired: []const u8) bool {
         var arena: std.heap.ArenaAllocator = .init(l.gpa);
         defer arena.deinit();
         var time_buf: [27]u8 = undefined;
@@ -272,14 +289,18 @@ const Leaser = struct {
                 .acquireTime = acquired,
                 .renewTime = l.now(&time_buf),
             },
-        }, .{}) catch return;
+        }, .{}) catch return true;
         var status: std.http.Status = .ok;
         fetch.apply(client, arena.allocator(), l.url, l.unix_socket, json, &status) catch |err| {
-            if (err == error.HttpStatus)
-                log.warn("PATCH {s}: HTTP {d} {s}", .{ l.url, @backingInt(status), status.phrase() orelse "" })
-            else
+            if (err != error.HttpStatus) {
                 log.warn("PATCH {s}: {s}", .{ l.url, @errorName(err) });
+                return true;
+            }
+            const done = final(status);
+            log.warn("PATCH {s}: HTTP {d} {s}{s}", .{ l.url, @backingInt(status), status.phrase() orelse "", if (done) "; no Lease from now on" else "" });
+            return !done;
         };
+        return true;
     }
 
     /// Now as a Kubernetes MicroTime: 2026-11-03T10:12:44.123456Z.
