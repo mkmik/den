@@ -510,6 +510,41 @@ test "typing makes a client's size win" {
     } else return error.SizeNotTaken;
 }
 
+// A watch-only client can't set the size, so den tells it: once with the
+// snapshot, then on every change.
+test "clients are told the size" {
+    var dir_buf: [64]u8 = undefined;
+    const runtime = try std.fmt.bufPrint(&dir_buf, "/tmp/den-test-w{d}", .{std.c.getpid()});
+    try sys.mkdirAll(runtime);
+    defer std.Io.Dir.cwd().deleteTree(testing.io, runtime) catch {};
+    try spawnDen(runtime, "ws", &.{ "/bin/sh", "-c", "sleep 100" }, "0s");
+    const sock = try std.fmt.allocPrint(gpa, "{s}/den/test/ws.sock", .{runtime});
+    defer gpa.free(sock);
+    defer if (sys.connectUnix(sock)) |fd| {
+        var k: Conn = .{ .fd = fd };
+        defer k.close();
+        k.send(.shutdown, &.{}) catch {};
+        while (true) _ = k.next() catch break;
+    } else |_| {};
+
+    var term = try newTerm();
+    defer term.deinit(gpa);
+    var watch = try Conn.open(sock);
+    defer watch.close();
+    try watch.send(.attach, &.{ &proto.le(u16, 10), &proto.le(u16, 5), &.{0} });
+    try testing.expectEqual(proto.Type.snapshot, (try watch.next()).type);
+    try watch.until(&term, "\"cols\":80,\"rows\":24");
+
+    var a = try Conn.open(sock);
+    defer a.close();
+    try a.attach(100, 30);
+    try testing.expectEqual(proto.Type.snapshot, (try a.next()).type);
+    try a.until(&term, "\"cols\":100,\"rows\":30");
+    try watch.until(&term, "\"cols\":100,\"rows\":30");
+    try a.send(.resize, &.{ &proto.le(u16, 90), &proto.le(u16, 20) });
+    try watch.until(&term, "\"cols\":90,\"rows\":20");
+}
+
 // The last client leaving keeps its size, so the same window attaching
 // again finds nothing to resize.
 test "the size stays after the last client leaves" {

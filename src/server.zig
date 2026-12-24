@@ -376,6 +376,8 @@ pub const Server = struct {
     stream: vt.TerminalStream = undefined,
     live: bool = false,
     size: proto.Size,
+    /// The size clients were last told; null: none yet, or an older den told them.
+    told_size: ?proto.Size = null,
     master: fd_t = -1,
     pid: c.pid_t = 0,
     /// Bytes read from the PTY so far: the stream offset.
@@ -696,6 +698,7 @@ pub const Server = struct {
             return false;
         }
         try s.reap();
+        try s.tellSize();
         if (s.upgrade_path != null and (s.quiet() or s.now() >= s.upgrade_deadline)) s.upgrade();
         return true;
     }
@@ -1185,6 +1188,8 @@ pub const Server = struct {
         screen: ?[]const u8 = null,
         phase: ?[]const u8 = null,
         exitCode: ?i32 = null,
+        cols: ?u16 = null,
+        rows: ?u16 = null,
     };
 
     fn fullState(s: *Server) Event {
@@ -1194,6 +1199,8 @@ pub const Server = struct {
             .screen = if (s.state.alternate) "alternate" else "main",
             .phase = if (s.state.exit_code == null) "Running" else "Exited",
             .exitCode = s.state.exit_code,
+            .cols = s.size.cols,
+            .rows = s.size.rows,
         };
     }
 
@@ -1259,6 +1266,15 @@ pub const Server = struct {
             try proto.append(s.gpa, &cl.out, .event, &.{json});
             s.flush(cl);
         };
+    }
+
+    /// Tell clients when the size has changed. Called once per round, after
+    /// the clients' frames and before the program's next output, so output
+    /// drawn for the new size always comes after it.
+    fn tellSize(s: *Server) !void {
+        if (s.told_size) |t| if (std.meta.eql(t, s.size)) return;
+        s.told_size = s.size;
+        try s.broadcastEvent(.{ .cols = s.size.cols, .rows = s.size.rows });
     }
 
     /// Tell clients about title, cwd and screen changes.

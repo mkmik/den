@@ -32,7 +32,9 @@
 //!     detach    both  empty
 //!     event     d->c  JSON object with the fields that changed:
 //!                     title, cwd, screen ("main"|"alternate"),
-//!                     phase ("Running"|"Exited"), exitCode
+//!                     phase ("Running"|"Exited"), exitCode, cols, rows.
+//!                     The first one, after the snapshot, has them all, so a
+//!                     watch-only client knows how wide to draw it.
 //!     status    c->d  empty; needs no attach. den answers with:
 //!               d->c  the Den resource (JSON) with its `status` filled in
 //!                     (see spec.Status)

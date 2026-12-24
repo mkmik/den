@@ -260,7 +260,7 @@ minutes of output.
 | `signal` | client → den | Send a signal to the program's process group |
 | `history` | client → den | Request logged lines in a range, streamed back |
 | `detach` | either | End the session; the program keeps running |
-| `event` | den → client | Status changes: title, cwd, screen switch, exit |
+| `event` | den → client | Status changes: title, cwd, screen switch, size, exit |
 
 Only one read-write client types at a time; watch-only clients are unlimited. When several
 clients attach with different sizes, the most recent read-write client sets the size.
