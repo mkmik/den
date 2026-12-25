@@ -561,6 +561,16 @@ test "nothing changes the size by itself" {
     }
     // The phone lost its network.
     try expectSize(sock, "gone", "33 39");
+    {
+        var phone = try Conn.open(sock);
+        defer phone.close();
+        try phone.attach(39, 33);
+        try testing.expectEqual(proto.Type.snapshot, (try phone.next()).type);
+        // It only puts its app away.
+        try phone.send(.detach, &.{&.{1}});
+        while (true) _ = phone.next() catch break;
+    }
+    try expectSize(sock, "away", "33 39");
     // Someone is at the Mac, and only says so.
     try mac.send(.resize, &.{ &proto.le(u16, 150), &proto.le(u16, 40) });
     try testing.expect(try waitSize(&mac, 150));

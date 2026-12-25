@@ -259,14 +259,15 @@ minutes of output.
 | `resize` | client → den | New size. The same size again says that the user is there |
 | `signal` | client → den | Send a signal to the program's process group |
 | `history` | client → den | Request logged lines in a range, streamed back |
-| `detach` | either | End the session and let go of the size; the program keeps running |
+| `detach` | either | End the session; the program keeps running. From a client, a 1 as payload keeps the size |
 | `event` | den → client | Status changes: title, cwd, screen switch, size, exit |
 
 Only one read-write client types at a time; watch-only clients are unlimited. When several
 clients attach with different sizes, the PTY has the size of the one the user did something at
 last: attached it, typed, or gave it the focus. den resizes the PTY and the emulator together.
 Nothing else changes the size, so the program doesn't redraw for a screen that nobody is at. A
-client that is just gone leaves its size. Only `detach` hands it back to the client used before.
+client that is just gone leaves its size, and so does one that says so when it detaches. Any other
+`detach` hands the size back to the client used before.
 Reports that a terminal sends by itself are not typing, and a window that changes while its client
 is not in use only counts once it is.
 

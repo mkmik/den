@@ -42,8 +42,8 @@ const Client = struct {
     /// Bytes of `out` already written.
     sent: usize = 0,
     dead: bool = false,
-    /// Said that it leaves, rather than just being gone.
-    detached: bool = false,
+    /// Said that it leaves, and not that it wants to keep the size.
+    let_go: bool = false,
     /// Sent `upgrade` and waits for the answer.
     upgrading: bool = false,
 
@@ -1091,9 +1091,11 @@ pub const Server = struct {
                 const sig = std.enums.fromInt(c.SIG, f.payload[0]) orelse return error.BadSignal;
                 _ = c.kill(-s.pid, sig);
             },
+            // With a 1, only the connection ends, as when an app goes to the
+            // background. Otherwise the user is done here.
             .detach => {
                 cl.dead = true;
-                cl.detached = true;
+                cl.let_go = f.payload.len == 0 or f.payload[0] != 1;
             },
             .status => {
                 const json = try s.statusJson(false);
@@ -1338,7 +1340,7 @@ pub const Server = struct {
                 i += 1;
                 continue;
             }
-            let_go = let_go or (cl.detached and s.inUse(cl));
+            let_go = let_go or (cl.let_go and s.inUse(cl));
             cl.deinit(s.gpa);
             s.gpa.destroy(cl);
             _ = s.clients.swapRemove(i);
