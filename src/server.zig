@@ -34,14 +34,16 @@ const Client = struct {
     attached: bool = false,
     rw: bool = false,
     size: proto.Size = .{ .cols = 80, .rows = 24 },
-    /// Bumped whenever a read-write client attaches or resizes; the highest
-    /// one sets the PTY size.
+    /// When a read-write client was last used, in den's own count (see
+    /// Server.use).
     seq: u64 = 0,
     in: std.ArrayList(u8) = .empty,
     out: std.ArrayList(u8) = .empty,
     /// Bytes of `out` already written.
     sent: usize = 0,
     dead: bool = false,
+    /// Said that it leaves, rather than just being gone.
+    detached: bool = false,
     /// Sent `upgrade` and waits for the answer.
     upgrading: bool = false,
 
@@ -1059,42 +1061,40 @@ pub const Server = struct {
                 cl.rw = f.payload[4] & 1 != 0;
                 cl.size = proto.readSize(f.payload) orelse s.size;
                 if (proto.readDisplay(f.payload)) |d| s.useDisplay(d);
-                if (cl.rw) {
-                    cl.seq = s.next_seq;
-                    s.next_seq += 1;
-                }
                 // Resize first, so the snapshot is drawn at the client's size.
-                try s.applySize();
+                if (cl.rw) try s.use(cl);
                 try s.sendSnapshot(cl);
                 try s.sendFullState(cl);
                 s.flush(cl);
             },
             // Watch-only clients cannot type; `den send` types without attaching.
             .input => if ((cl.rw or !cl.attached) and s.master >= 0) {
-                // Typing marks the client the user is at: its size wins. A
-                // focus-out report (mode 1004) is the user leaving, so not that.
+                // Typing marks the client the user is at: its size wins.
                 const focus = std.mem.eql(u8, f.payload, "\x1b[O") or std.mem.eql(u8, f.payload, "\x1b[I");
-                if (cl.attached and cl.seq + 1 != s.next_seq and !std.mem.eql(u8, f.payload, "\x1b[O")) {
-                    cl.seq = s.next_seq;
-                    s.next_seq += 1;
-                    try s.applySize();
-                }
+                if (cl.attached and !unasked(f.payload)) try s.use(cl);
                 // The user is back: what was done or failed has been seen.
                 if (cl.attached and !focus) s.program.drop(s.gpa, &.{ .done, .@"error" });
                 try s.pty_in.appendSlice(s.gpa, f.payload);
                 s.writePty();
             },
+            // A window can change by itself, as when a monitor goes to sleep, so
+            // only the client in use resizes the PTY. For another one, den keeps
+            // the size until it is used. Sending the size it already has says
+            // that the user is there, without typing anything.
             .resize => if (cl.rw) {
-                cl.size = proto.readSize(f.payload) orelse return error.BadSize;
-                cl.seq = s.next_seq;
-                s.next_seq += 1;
-                try s.applySize();
+                const size = proto.readSize(f.payload) orelse return error.BadSize;
+                const same = std.meta.eql(size, cl.size);
+                cl.size = size;
+                if (same or s.inUse(cl)) try s.use(cl);
             },
             .signal => if (cl.rw and f.payload.len >= 1 and s.state.exit_code == null) {
                 const sig = std.enums.fromInt(c.SIG, f.payload[0]) orelse return error.BadSignal;
                 _ = c.kill(-s.pid, sig);
             },
-            .detach => cl.dead = true,
+            .detach => {
+                cl.dead = true;
+                cl.detached = true;
+            },
             .status => {
                 const json = try s.statusJson(false);
                 defer s.gpa.free(json);
@@ -1124,23 +1124,36 @@ pub const Server = struct {
         }
     }
 
-    /// The most recent read-write client sets the size. When the last one
-    /// leaves, the size stays: the next client is most often the same window
-    /// coming back (its app restarting), and shrinking to the spec's size in
-    /// between would make the program redraw and the shell rewrap twice.
-    fn applySize(s: *Server) !void {
-        var want: ?proto.Size = null;
-        var best: u64 = 0;
-        for (s.clients.items) |cl| if (cl.attached and cl.rw and !cl.dead and cl.seq > best) {
-            best = cl.seq;
-            want = cl.size;
-        };
-        const w = want orelse return;
+    /// The user does something at this client, so the program gets its size, and
+    /// keeps it until the user does something at another one. A client that is
+    /// just gone, like a phone without a network, changes nothing: it often
+    /// comes back, and nobody may be at the others. Resizing would make the
+    /// program redraw and the shell rewrap twice for nothing.
+    fn use(s: *Server, cl: *Client) !void {
+        if (!s.inUse(cl)) {
+            cl.seq = s.next_seq;
+            s.next_seq += 1;
+        }
         // After exit the final screen keeps the size it had.
-        if (std.meta.eql(w, s.size) or !s.live) return;
-        s.size = w;
-        try s.term.resize(s.gpa, .{ .cols = w.cols, .rows = w.rows });
+        if (std.meta.eql(cl.size, s.size) or !s.live) return;
+        s.size = cl.size;
+        try s.term.resize(s.gpa, .{ .cols = s.size.cols, .rows = s.size.rows });
         if (s.master >= 0) sys.setWinsize(s.master, s.winsize());
+    }
+
+    /// Whether this client was used last. None is after that one has gone.
+    fn inUse(s: *const Server, cl: *const Client) bool {
+        return cl.seq > 0 and cl.seq + 1 == s.next_seq;
+    }
+
+    /// The client in use let go of the terminal, so the one used before it
+    /// gets it back. When there is none, the size stays.
+    fn handBack(s: *Server) !void {
+        var last: ?*Client = null;
+        for (s.clients.items) |cl| if (cl.attached and cl.rw and !cl.dead) {
+            if (last == null or cl.seq > last.?.seq) last = cl;
+        };
+        if (last) |cl| try s.use(cl);
     }
 
     /// Pixel sizes too: programs that draw images (kitty graphics, sixel)
@@ -1318,21 +1331,44 @@ pub const Server = struct {
     /// Drop dead clients.
     fn reap(s: *Server) !void {
         var i: usize = 0;
-        var resize = false;
+        var let_go = false;
         while (i < s.clients.items.len) {
             const cl = s.clients.items[i];
             if (!cl.dead) {
                 i += 1;
                 continue;
             }
-            resize = resize or cl.rw;
+            let_go = let_go or (cl.detached and s.inUse(cl));
             cl.deinit(s.gpa);
             s.gpa.destroy(cl);
             _ = s.clients.swapRemove(i);
         }
-        if (resize) try s.applySize();
+        if (let_go) try s.handBack();
     }
 };
+
+/// Whether a client's terminal sent all of this by itself, without the user:
+/// that it lost the focus or can('t) be seen, that the system went dark or
+/// light, or its size.
+fn unasked(data: []const u8) bool {
+    var rest = data;
+    while (rest.len > 0) {
+        const len = for ([_][]const u8{ "\x1b[O", "\x1b[?997;1n", "\x1b[?997;2n", "\x1b[?999;1n", "\x1b[?999;2n" }) |r| {
+            if (std.mem.startsWith(u8, rest, r)) break r.len;
+        } else if (std.mem.startsWith(u8, rest, "\x1b[48;"))
+            (std.mem.indexOfNone(u8, rest[5..], "0123456789;") orelse return false) + 6
+        else
+            return false;
+        if (rest[2] == '4' and rest[len - 1] != 't') return false;
+        rest = rest[len..];
+    }
+    return data.len > 0;
+}
+
+test unasked {
+    for ([_][]const u8{ "\x1b[O", "\x1b[?997;1n", "\x1b[O\x1b[?999;2n", "\x1b[48;24;80;432;720t" }) |r| try std.testing.expect(unasked(r));
+    for ([_][]const u8{ "", "a", "\x1b[I", "\x1b[A", "\x1b[Oa", "\x1b[48;5u", "\x1b[48;24", "\x1b[?999;1n\r" }) |r| try std.testing.expect(!unasked(r));
+}
 
 /// A waitpid status as a shell shows it: the exit code, or 128 + signal.
 fn exitCode(status: c_int) i32 {
