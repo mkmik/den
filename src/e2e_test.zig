@@ -510,6 +510,92 @@ test "typing makes a client's size win" {
     } else return error.SizeNotTaken;
 }
 
+// The size stays with the client that was used last, until another one is.
+test "nothing changes the size by itself" {
+    var dir_buf: [64]u8 = undefined;
+    const runtime = try std.fmt.bufPrint(&dir_buf, "/tmp/den-test-u{d}", .{std.c.getpid()});
+    try sys.mkdirAll(runtime);
+    defer std.Io.Dir.cwd().deleteTree(testing.io, runtime) catch {};
+    try spawnDen(runtime, "us", &.{ "/bin/sh", "-c", "stty -echo; while read x; do echo \"$x $(stty size)\"; done" }, "0s");
+    const sock = try std.fmt.allocPrint(gpa, "{s}/den/test/us.sock", .{runtime});
+    defer gpa.free(sock);
+    defer if (sys.connectUnix(sock)) |fd| {
+        var k: Conn = .{ .fd = fd };
+        defer k.close();
+        k.send(.shutdown, &.{}) catch {};
+        while (true) _ = k.next() catch break;
+    } else |_| {};
+    const expectSize = struct {
+        fn f(path: []const u8, comptime name: []const u8, comptime size: []const u8) !void {
+            // Typed without attaching, as den send does.
+            var c = try Conn.open(path);
+            defer c.close();
+            try c.send(.input, &.{name ++ "\n"});
+            for (0..100) |_| {
+                const h = try history(path);
+                defer gpa.free(h);
+                if (std.mem.indexOf(u8, h, name ++ " ")) |i| {
+                    try testing.expectStringStartsWith(h[i..], name ++ " " ++ size);
+                    return;
+                }
+                sys.sleepMs(20);
+            } else return error.NoAnswer;
+        }
+    }.f;
+
+    var mac = try Conn.open(sock);
+    defer mac.close();
+    try mac.attach(160, 45);
+    try testing.expectEqual(proto.Type.snapshot, (try mac.next()).type);
+    {
+        var phone = try Conn.open(sock);
+        defer phone.close();
+        try phone.attach(39, 33);
+        try testing.expectEqual(proto.Type.snapshot, (try phone.next()).type);
+        try expectSize(sock, "phone", "33 39");
+        // The Mac goes dark at sunset and hides its window, and a monitor sleeps.
+        try mac.send(.input, &.{"\x1b[?997;1n"});
+        try mac.send(.input, &.{"\x1b[O\x1b[?999;2n"});
+        try mac.send(.resize, &.{ &proto.le(u16, 150), &proto.le(u16, 40) });
+        try expectSize(sock, "mac", "33 39");
+    }
+    // The phone lost its network.
+    try expectSize(sock, "gone", "33 39");
+    {
+        var phone = try Conn.open(sock);
+        defer phone.close();
+        try phone.attach(39, 33);
+        try testing.expectEqual(proto.Type.snapshot, (try phone.next()).type);
+        // It only puts its app away.
+        try phone.send(.detach, &.{&.{1}});
+        while (true) _ = phone.next() catch break;
+    }
+    try expectSize(sock, "away", "33 39");
+    // Someone is at the Mac, and only says so.
+    try mac.send(.resize, &.{ &proto.le(u16, 150), &proto.le(u16, 40) });
+    try testing.expect(try waitSize(&mac, 150));
+    try expectSize(sock, "there", "40 150");
+    {
+        var phone = try Conn.open(sock);
+        defer phone.close();
+        try phone.attach(39, 33);
+        try testing.expectEqual(proto.Type.snapshot, (try phone.next()).type);
+        try expectSize(sock, "again", "33 39");
+        // This time it lets go.
+        try phone.send(.detach, &.{});
+        try testing.expect(try waitSize(&mac, 150));
+    }
+    try expectSize(sock, "back", "40 150");
+}
+
+/// Reads frames until den tells that there are `cols` columns.
+fn waitSize(c: *Conn, comptime cols: u16) !bool {
+    while (true) {
+        const f = c.next() catch |err| return if (err == error.Timeout) false else err;
+        if (f.type == .event and std.mem.indexOf(u8, f.payload, std.fmt.comptimePrint("\"cols\":{d},", .{cols})) != null) return true;
+    }
+}
+
 // A watch-only client can't set the size, so den tells it: once with the
 // snapshot, then on every change.
 test "clients are told the size" {
