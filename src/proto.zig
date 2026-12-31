@@ -12,8 +12,14 @@
 //!                     bit 1: display follows), then with bit 1:
 //!                     u8 fg r, g, b, u8 bg r, g, b, u16 cell width and
 //!                     height in pixels (0: unknown). den answers the
-//!                     program's color and size questions with the last
-//!                     display a client sent.
+//!                     program's color and size questions with the
+//!                     display of the read-write client used last, or of
+//!                     the one before if that one sent none.
+//!     display   c->d  the same 10 bytes. For a client that also talks to
+//!                     older dens: they ignore this frame, while they
+//!                     give the display in an attach frame to all clients.
+//!                     den only keeps it until the client is used, so
+//!                     send it before attach or resize.
 //!     snapshot  d->c  u64 offset, VT bytes that rebuild the screen as of offset
 //!     output    d->c  u64 offset, PTY bytes starting at offset, minus
 //!                     terminal queries: den answers those itself, so the
@@ -65,6 +71,7 @@ pub const Type = enum(u8) {
     status = 10,
     shutdown = 11,
     upgrade = 12,
+    display = 13,
     _,
 };
 
@@ -102,7 +109,7 @@ pub fn next(buf: []const u8, max: usize) error{FrameTooLarge}!?struct { Frame, u
 
 pub const Size = struct { cols: u16, rows: u16 };
 
-/// What the client's terminal looks like, from an attach frame.
+/// What the client's terminal looks like, from an attach or a display frame.
 pub const Display = struct {
     fg: [3]u8,
     bg: [3]u8,
@@ -110,13 +117,13 @@ pub const Display = struct {
     cell_height: u16,
 };
 
-pub fn readDisplay(attach: []const u8) ?Display {
-    if (attach.len < 15 or attach[4] & 2 == 0) return null;
+pub fn readDisplay(p: []const u8) ?Display {
+    if (p.len < 10) return null;
     return .{
-        .fg = attach[5..8].*,
-        .bg = attach[8..11].*,
-        .cell_width = std.mem.readInt(u16, attach[11..13], .little),
-        .cell_height = std.mem.readInt(u16, attach[13..15], .little),
+        .fg = p[0..3].*,
+        .bg = p[3..6].*,
+        .cell_width = std.mem.readInt(u16, p[6..8], .little),
+        .cell_height = std.mem.readInt(u16, p[8..10], .little),
     };
 }
 

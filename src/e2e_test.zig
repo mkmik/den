@@ -476,6 +476,62 @@ fn waitHistory(sock: []const u8, needle: []const u8) ![]u8 {
     return error.NeverAppeared;
 }
 
+// Two terminals with different fonts and colors: programs hear about the one
+// that the user is at.
+test "den answers with the display of the client in use" {
+    var dir_buf: [64]u8 = undefined;
+    const runtime = try std.fmt.bufPrint(&dir_buf, "/tmp/den-test-w{d}", .{std.c.getpid()});
+    try sys.mkdirAll(runtime);
+    defer std.Io.Dir.cwd().deleteTree(testing.io, runtime) catch {};
+    const script =
+        \\while read x; do
+        \\  stty -icanon -echo min 0 time 10; printf '\033[16t\033]11;?\033\\' >/dev/tty
+        \\  r=$(dd bs=256 count=1 2>/dev/null)$(dd bs=256 count=1 2>/dev/null)
+        \\  stty icanon echo; echo "$x=[$(printf '%s' "$r" | tr -d '\033')]"
+        \\done
+    ;
+    try spawnDen(runtime, "dp", &.{ "/bin/sh", "-c", script }, "0s");
+    const sock = try std.fmt.allocPrint(gpa, "{s}/den/test/dp.sock", .{runtime});
+    defer gpa.free(sock);
+    defer if (sys.connectUnix(sock)) |fd| {
+        var k: Conn = .{ .fd = fd };
+        defer k.close();
+        k.send(.shutdown, &.{}) catch {};
+        while (true) _ = k.next() catch break;
+    } else |_| {};
+
+    const size = proto.le(u16, 80) ++ proto.le(u16, 24);
+    var mac = try Conn.open(sock);
+    defer mac.close();
+    try mac.send(.attach, &.{ &size, &.{0b11}, &.{ 0xc0, 0xc0, 0xc0, 0x10, 0x20, 0x30 }, &proto.le(u16, 9), &proto.le(u16, 18) });
+    // The same size, so only the display differs.
+    var phone = try Conn.open(sock);
+    defer phone.close();
+    try phone.send(.display, &.{ &.{ 0, 0, 0, 0xff, 0xff, 0xff }, &proto.le(u16, 20), &proto.le(u16, 40) });
+    try phone.send(.attach, &.{ &size, &.{1} });
+    // Watching changes nothing.
+    var watcher = try Conn.open(sock);
+    defer watcher.close();
+    try watcher.send(.attach, &.{ &size, &.{0b10}, &.{ 0, 0, 0, 1, 1, 1 }, &proto.le(u16, 1), &proto.le(u16, 1) });
+    _ = try watcher.next();
+
+    const Step = struct { conn: *Conn, name: []const u8, cell: []const u8, bg: []const u8 };
+    for ([_]Step{
+        .{ .conn = &phone, .name = "one", .cell = "[6;40;20t", .bg = "rgb:ffff/ffff/ffff" },
+        .{ .conn = &mac, .name = "two", .cell = "[6;18;9t", .bg = "rgb:1010/2020/3030" },
+        .{ .conn = &phone, .name = "three", .cell = "[6;40;20t", .bg = "rgb:ffff/ffff/ffff" },
+    }) |step| {
+        try step.conn.send(.input, &.{ step.name, "\r" });
+        const mark = try std.fmt.allocPrint(gpa, "{s}=[", .{step.name});
+        defer gpa.free(mark);
+        const h = try waitHistory(sock, mark);
+        defer gpa.free(h);
+        const got = h[std.mem.indexOf(u8, h, mark).?..];
+        try testing.expect(std.mem.indexOf(u8, got, step.cell) != null);
+        try testing.expect(std.mem.indexOf(u8, got, step.bg) != null);
+    }
+}
+
 // With two clients attached, the one that typed last sets the size.
 test "typing makes a client's size win" {
     var dir_buf: [64]u8 = undefined;
