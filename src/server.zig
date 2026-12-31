@@ -34,6 +34,8 @@ const Client = struct {
     attached: bool = false,
     rw: bool = false,
     size: proto.Size = .{ .cols = 80, .rows = 24 },
+    /// What its terminal looks like, if it said so.
+    display: ?proto.Display = null,
     /// When a read-write client was last used, in den's own count (see
     /// Server.use).
     seq: u64 = 0,
@@ -397,7 +399,7 @@ pub const Server = struct {
     filter: queries.Filter = .{},
     /// Output minus queries, for the current read.
     shown: std.ArrayList(u8) = .empty,
-    /// Cell size in pixels from the last client display; 0 if unknown.
+    /// Cell size in pixels of the client in use (see `use`); 0 if unknown.
     cell_width: u16 = 0,
     cell_height: u16 = 0,
     /// A client sent `shutdown`.
@@ -461,6 +463,13 @@ pub const Server = struct {
         }
         defer s.freeTerminal();
         try s.pty_in.appendSlice(s.gpa, st.pty_in);
+        // An older den does not say which client sent this display.
+        const display: ?proto.Display = if (h.fg == null or h.bg == null) null else .{
+            .fg = h.fg.?,
+            .bg = h.bg.?,
+            .cell_width = h.cell_width,
+            .cell_height = h.cell_height,
+        };
         for (h.clients, st.client_in, st.client_out) |hc, in, out| {
             const cl = try s.gpa.create(Client);
             cl.* = .{
@@ -468,6 +477,7 @@ pub const Server = struct {
                 .attached = hc.attached,
                 .rw = hc.rw,
                 .size = .{ .cols = hc.cols, .rows = hc.rows },
+                .display = hc.display orelse display,
                 .seq = hc.seq,
                 .upgrading = hc.upgrading,
             };
@@ -806,6 +816,7 @@ pub const Server = struct {
                 .rw = cl.rw,
                 .cols = cl.size.cols,
                 .rows = cl.size.rows,
+                .display = cl.display,
                 .seq = cl.seq,
                 .upgrading = cl.upgrading,
             });
@@ -999,16 +1010,6 @@ pub const Server = struct {
         return .{ .rows = s.size.rows, .columns = s.size.cols, .cell_width = s.cell_width, .cell_height = s.cell_height };
     }
 
-    /// Answer color and size questions the way the client's terminal would.
-    fn useDisplay(s: *Server, d: proto.Display) void {
-        s.cell_width = d.cell_width;
-        s.cell_height = d.cell_height;
-        if (!s.live) return;
-        if (s.master >= 0) sys.setWinsize(s.master, s.winsize());
-        s.term.colors.foreground.default = .{ .r = d.fg[0], .g = d.fg[1], .b = d.fg[2] };
-        s.term.colors.background.default = .{ .r = d.bg[0], .g = d.bg[1], .b = d.bg[2] };
-    }
-
     fn writePty(s: *Server) void {
         if (s.master < 0) return;
         const n = c.write(s.master, s.pty_in.items.ptr, s.pty_in.items.len);
@@ -1060,7 +1061,7 @@ pub const Server = struct {
                 cl.attached = true;
                 cl.rw = f.payload[4] & 1 != 0;
                 cl.size = proto.readSize(f.payload) orelse s.size;
-                if (proto.readDisplay(f.payload)) |d| s.useDisplay(d);
+                if (f.payload[4] & 2 != 0) cl.display = proto.readDisplay(f.payload[5..]) orelse cl.display;
                 // Resize first, so the snapshot is drawn at the client's size.
                 if (cl.rw) try s.use(cl);
                 try s.sendSnapshot(cl);
@@ -1087,6 +1088,7 @@ pub const Server = struct {
                 cl.size = size;
                 if (same or s.inUse(cl)) try s.use(cl);
             },
+            .display => cl.display = proto.readDisplay(f.payload) orelse return error.ShortFrame,
             .signal => if (cl.rw and f.payload.len >= 1 and s.state.exit_code == null) {
                 const sig = std.enums.fromInt(c.SIG, f.payload[0]) orelse return error.BadSignal;
                 _ = c.kill(-s.pid, sig);
@@ -1126,8 +1128,9 @@ pub const Server = struct {
         }
     }
 
-    /// The user does something at this client, so the program gets its size, and
-    /// keeps it until the user does something at another one. A client that is
+    /// The user does something at this client, so the program gets its size
+    /// and den answers color and size questions the way its terminal would, until
+    /// the user does something at another one. A client that is
     /// just gone, like a phone without a network, changes nothing: it often
     /// comes back, and nobody may be at the others. Resizing would make the
     /// program redraw and the shell rewrap twice for nothing.
@@ -1137,9 +1140,18 @@ pub const Server = struct {
             s.next_seq += 1;
         }
         // After exit the final screen keeps the size it had.
-        if (std.meta.eql(cl.size, s.size) or !s.live) return;
-        s.size = cl.size;
-        try s.term.resize(s.gpa, .{ .cols = s.size.cols, .rows = s.size.rows });
+        if (!s.live) return;
+        if (cl.display) |d| {
+            s.cell_width = d.cell_width;
+            s.cell_height = d.cell_height;
+            s.term.colors.foreground.default = .{ .r = d.fg[0], .g = d.fg[1], .b = d.fg[2] };
+            s.term.colors.background.default = .{ .r = d.bg[0], .g = d.bg[1], .b = d.bg[2] };
+        }
+        if (!std.meta.eql(cl.size, s.size)) {
+            s.size = cl.size;
+            try s.term.resize(s.gpa, .{ .cols = s.size.cols, .rows = s.size.rows });
+        }
+        // The program only hears of it (SIGWINCH) if something changed.
         if (s.master >= 0) sys.setWinsize(s.master, s.winsize());
     }
 

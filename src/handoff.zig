@@ -28,6 +28,7 @@
 const std = @import("std");
 const c = std.c;
 const sys = @import("sys.zig");
+const proto = @import("proto.zig");
 const program_status = @import("program_status.zig");
 
 /// The state format this den writes. Bump it when a new den could not
@@ -42,6 +43,8 @@ pub const Client = struct {
     rw: bool,
     cols: u16,
     rows: u16,
+    /// Null too if the old den did not keep one per client.
+    display: ?proto.Display = null,
     seq: u64,
     /// This client asked for the upgrade; the new den answers it.
     upgrading: bool = false,
@@ -75,7 +78,7 @@ pub const Header = struct {
     rows: u16,
     cell_width: u16 = 0,
     cell_height: u16 = 0,
-    /// The default colors from the last client display.
+    /// The default colors of the client in use.
     fg: ?[3]u8 = null,
     bg: ?[3]u8 = null,
     next_seq: u64,
@@ -296,7 +299,7 @@ test "state round trip" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const clients = [_]Client{
-        .{ .fd = 5, .attached = true, .rw = true, .cols = 80, .rows = 24, .seq = 3 },
+        .{ .fd = 5, .attached = true, .rw = true, .cols = 80, .rows = 24, .display = .{ .fg = .{ 200, 201, 202 }, .bg = .{ 1, 2, 3 }, .cell_width = 9, .cell_height = 18 }, .seq = 3 },
         .{ .fd = 6, .attached = false, .rw = false, .cols = 1, .rows = 1, .seq = 0, .upgrading = true },
     };
     const bytes = try encode(testing.allocator, .{
