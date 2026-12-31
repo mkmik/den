@@ -71,10 +71,15 @@ pub fn write(w: *Writer, term: *Terminal, for_: For) Writer.Error!void {
     try writeColorOverrides(w, term);
 
     const primary = term.screens.get(.primary).?;
-    try writeScrollback(w, primary);
+    var sent: Sent = .empty;
+    defer sent.deinit(primary.alloc);
+    try writeScrollback(w, primary, &sent, for_);
 
     if (term.screens.active_key == .alternate) {
-        // Main screen's visible rows and cursor, then switch.
+        // Main screen's visible rows and cursor, then switch. The alternate
+        // screen has images of its own, so none of them are sent yet.
+        try writeImages(w, primary, &sent);
+        sent.clearRetainingCapacity();
         var f: vt.formatter.ScreenFormatter = .init(primary, unwrapped);
         f.content = .{ .selection = visible(primary) };
         f.extra = .all;
@@ -91,7 +96,7 @@ pub fn write(w: *Writer, term: *Terminal, for_: For) Writer.Error!void {
     const active = term.screens.active;
     // Before the formatter: it sets modes (origin mode would skew our cursor
     // moves) and leaves the cursor where the program had it.
-    try writeImages(w, active);
+    try writeImages(w, active, &sent);
     var f: vt.formatter.TerminalFormatter = .init(term, unwrapped);
     f.content = .{ .selection = visible(active) };
     f.extra = .{
@@ -145,72 +150,180 @@ fn trimEnd(out: *Writer.Allocating) void {
 
 /// Start from a clean viewport, push `screen`'s scrollback rows through it
 /// into the client's own scrollback, and leave a clean viewport again.
-fn writeScrollback(w: *Writer, screen: *Screen) Writer.Error!void {
+///
+/// Images can only be put on the viewport, so the rows go out in pieces: each
+/// piece ends with a line that has images, and they are put there before the
+/// next rows push it up.
+fn writeScrollback(w: *Writer, screen: *Screen, sent: *Sent, for_: For) Writer.Error!void {
     try w.writeAll(clear);
     const pages = &screen.pages;
     const top = pages.getTopLeft(.screen);
     const active_top = pages.getTopLeft(.active);
     if (top.eql(active_top)) return;
-    var bottom = active_top.up(1) orelse return;
-    bottom.x = @intCast(pages.cols - 1);
+    const rows = pages.pointFromPin(.screen, active_top).?.screen.y;
+
+    var images = historyImages(screen, rows, for_) catch return error.WriteFailed;
+    defer images.deinit(screen.alloc);
 
     var f: vt.formatter.ScreenFormatter = .init(screen, unwrapped);
-    f.content = .{ .selection = vt.Selection.init(top, bottom, false) };
-    try f.format(w);
+    // Keep blank rows at the end of a piece: they are part of the layout, and
+    // an image's row is often blank.
+    f.opts.trim = false;
+    var start = top;
+    var row: u32 = 0;
+    var i: usize = 0;
+    while (row < rows) {
+        // The last row of this piece: the end of the line with the next image,
+        // as the client has to wrap a line by itself.
+        var last = rows - 1;
+        if (i < images.items.len) {
+            var end = start.down(images.items[i].row - row).?;
+            last = images.items[i].row;
+            while (last + 1 < rows and end.rowAndCell().row.wrap) : (last += 1) end = end.down(1).?;
+        }
+        var end = start.down(last - row).?;
+        end.x = @intCast(pages.cols - 1);
+        f.content = .{ .selection = vt.Selection.init(start, end, false) };
+        try f.format(w);
+
+        while (i < images.items.len and images.items[i].row <= last) : (i += 1) {
+            const h = images.items[i];
+            // Up to its row and down again. Not ESC 7 and ESC 8: the program's
+            // own ESC 8 would find that position.
+            // ponytail: stops at the top of the viewport, so an image on a line
+            // that wraps over more than a whole screen ends up too low.
+            if (h.row < last) try w.print("\x1b[{d}A", .{last - h.row});
+            try w.print("\x1b[{d}G", .{h.image.pin.x + 1});
+            try putImage(w, screen, sent, h.image);
+            if (h.row < last) try w.print("\x1b[{d}B", .{last - h.row});
+        }
+        row = last + 1;
+        if (row == rows) break;
+        try w.writeAll("\r\n");
+        start = end.down(1).?;
+        start.x = 0;
+    }
 
     // The last history rows are still in the viewport; scroll every one of
-    // them up into scrollback before clearing the viewport.
+    // them up into scrollback. That leaves the viewport blank. Erasing it
+    // would also delete an image that reaches down into it from scrollback.
     for (0..pages.rows) |_| try w.writeAll("\r\n");
-    try w.writeAll(clear);
+    try w.writeAll("\x1b[H");
+}
+
+/// The images a client already has: each is sent once, however often it is put.
+const Sent = std.AutoHashMapUnmanaged(u32, void);
+
+const ImageStorage = @FieldType(Screen, "kitty_images");
+
+/// An image put somewhere on the screen that we can put on another one.
+const Image = struct {
+    key: ImageStorage.PlacementKey,
+    p: ImageStorage.Placement,
+    pin: vt.Pin,
+    img: @FieldType(@FieldType(ImageStorage, "images").KV, "value"),
+    /// The `f` key of the protocol.
+    format: u8,
+    data: []const u8,
+
+    /// ponytail: null for relative (P=) and virtual (U=1) placements and for
+    /// formats a program cannot send as they are (gray, from a PNG).
+    fn init(screen: *Screen, e: @FieldType(ImageStorage, "placements").Entry) ?Image {
+        const pin = switch (e.value_ptr.location) {
+            .pin => |pin| pin.*,
+            else => return null,
+        };
+        if (pin.garbage) return null;
+        const img = screen.kitty_images.images.get(e.key_ptr.image_id) orelse return null;
+        return .{
+            .key = e.key_ptr.*,
+            .p = e.value_ptr.*,
+            .pin = pin,
+            .img = img,
+            .format = switch (img.format) {
+                .rgb => 24,
+                .rgba => 32,
+                else => return null,
+            },
+            .data = img.data.bytes() orelse return null,
+        };
+    }
+};
+
+const HistoryImage = struct {
+    /// Counted from the first row of the scrollback.
+    row: u32,
+    image: Image,
+
+    fn above(_: void, a: HistoryImage, b: HistoryImage) bool {
+        return a.row < b.row;
+    }
+};
+
+/// How many bytes of images in scrollback a client gets, the newest ones: it
+/// may be a phone, and it gets them again each time it attaches.
+/// ponytail: counts an image again for each place it is put at.
+const max_history_images = 1 << 20;
+
+/// The images that start in the first `rows` rows (the scrollback), top first.
+fn historyImages(screen: *Screen, rows: u32, for_: For) !std.ArrayList(HistoryImage) {
+    var list: std.ArrayList(HistoryImage) = .empty;
+    errdefer list.deinit(screen.alloc);
+    var it = screen.kitty_images.placements.iterator();
+    while (it.next()) |e| {
+        const image = Image.init(screen, e) orelse continue;
+        const pt = screen.pages.pointFromPin(.screen, image.pin) orelse continue;
+        if (pt.screen.y < rows) try list.append(screen.alloc, .{ .row = pt.screen.y, .image = image });
+    }
+    std.mem.sort(HistoryImage, list.items, {}, HistoryImage.above);
+    if (for_ == .client) {
+        var bytes: usize = 0;
+        var keep = list.items.len;
+        while (keep > 0) : (keep -= 1) {
+            bytes += list.items[keep - 1].image.data.len;
+            if (bytes > max_history_images) break;
+        }
+        list.replaceRangeAssumeCapacity(0, keep, &.{});
+    }
+    return list;
 }
 
 /// Kitty graphics on the visible rows: the formatter only writes cells, so
-/// images would vanish on reattach. Each image is sent once (a=t) and each of
-/// its placements is put back at its cell (a=p). q=2: no replies to the client.
-/// ponytail: visible rows only; placements in scrollback, relative (P=) and
-/// virtual (U=1) placements, and gray images (from PNGs) are dropped.
-fn writeImages(w: *Writer, screen: *Screen) Writer.Error!void {
-    const storage = &screen.kitty_images;
-    var sent: std.AutoHashMapUnmanaged(u32, void) = .empty;
-    defer sent.deinit(screen.alloc);
-
-    var it = storage.placements.iterator();
+/// images would vanish on reattach.
+fn writeImages(w: *Writer, screen: *Screen, sent: *Sent) Writer.Error!void {
+    var it = screen.kitty_images.placements.iterator();
     while (it.next()) |e| {
-        const p = e.value_ptr;
-        const pin = switch (p.location) {
-            .pin => |pin| pin,
-            else => continue,
-        };
-        const pt = screen.pages.pointFromPin(.active, pin.*) orelse continue;
-        const id = e.key_ptr.image_id;
-        const img = storage.images.get(id) orelse continue;
-        const f: u8 = switch (img.format) {
-            .rgb => 24,
-            .rgba => 32,
-            else => continue,
-        };
-        const data = img.data.bytes() orelse continue;
-
-        const gop = sent.getOrPut(screen.alloc, id) catch return error.WriteFailed;
-        if (!gop.found_existing) {
-            try w.print("\x1b_Ga=t,q=2,i={d},f={d},s={d},v={d}", .{ id, f, img.width, img.height });
-            try writeChunked(w, data);
-        }
-
-        try w.print("\x1b[{d};{d}H\x1b_Ga=p,q=2,C=1,i={d}", .{ pt.active.y + 1, pt.active.x + 1, id });
-        const pid = e.key_ptr.placement_id;
-        if (pid.tag == .external) try w.print(",p={d}", .{pid.id});
-        inline for (.{
-            .{ "c", p.columns },      .{ "r", p.rows },
-            .{ "X", p.x_offset },     .{ "Y", p.y_offset },
-            .{ "x", p.source_x },     .{ "y", p.source_y },
-            .{ "w", p.source_width }, .{ "h", p.source_height },
-        }) |kv| if (kv[1] != 0) try w.print("," ++ kv[0] ++ "={d}", .{kv[1]});
-        if (p.z != 0) try w.print(",z={d}", .{p.z});
-        try w.writeAll("\x1b\\");
+        const image = Image.init(screen, e) orelse continue;
+        const pt = screen.pages.pointFromPin(.active, image.pin) orelse continue;
+        try w.print("\x1b[{d};{d}H", .{ pt.active.y + 1, pt.active.x + 1 });
+        try putImage(w, screen, sent, image);
     }
     // Callers expect the cursor home, where `clear` left it.
-    if (sent.count() > 0) try w.writeAll("\x1b[H");
+    try w.writeAll("\x1b[H");
+}
+
+/// Put an image at the cursor (a=p), after sending it if the client doesn't
+/// have it yet (a=t). q=2: no replies to the client.
+fn putImage(w: *Writer, screen: *Screen, sent: *Sent, image: Image) Writer.Error!void {
+    const id = image.key.image_id;
+    const gop = sent.getOrPut(screen.alloc, id) catch return error.WriteFailed;
+    if (!gop.found_existing) {
+        try w.print("\x1b_Ga=t,q=2,i={d},f={d},s={d},v={d}", .{ id, image.format, image.img.width, image.img.height });
+        try writeChunked(w, image.data);
+    }
+
+    try w.print("\x1b_Ga=p,q=2,C=1,i={d}", .{id});
+    const pid = image.key.placement_id;
+    if (pid.tag == .external) try w.print(",p={d}", .{pid.id});
+    const p = image.p;
+    inline for (.{
+        .{ "c", p.columns },      .{ "r", p.rows },
+        .{ "X", p.x_offset },     .{ "Y", p.y_offset },
+        .{ "x", p.source_x },     .{ "y", p.source_y },
+        .{ "w", p.source_width }, .{ "h", p.source_height },
+    }) |kv| if (kv[1] != 0) try w.print("," ++ kv[0] ++ "={d}", .{kv[1]});
+    if (p.z != 0) try w.print(",z={d}", .{p.z});
+    try w.writeAll("\x1b\\");
 }
 
 /// Finish an APC whose keys are already written: base64 `data` in chunks of
@@ -399,6 +512,68 @@ test "kitty images on the visible screen are replayed" {
     try testing.expectEqual(2, pt.active.y);
     const img = st.images.get(e.key_ptr.image_id).?;
     try testing.expectEqualSlices(u8, src.screens.active.kitty_images.images.get(e.key_ptr.image_id).?.data.bytes().?, img.data.bytes().?);
+}
+
+/// What ~/bin/hr prints: a 1x4 image over 10x1 cells, on a line of its own.
+const rule = "\x1b_Ga=T,f=32,s=1,v=4,c=10,r=1,C=1;AAAAAAAAAACAgID/AAAAAA==\x1b\\\r\n";
+
+/// The rows of `t`'s main screen that have an image, counted from the start
+/// of its scrollback, top first.
+fn imageRows(t: *Terminal, buf: []u32) ![]u32 {
+    const screen = t.screens.get(.primary).?;
+    var n: usize = 0;
+    var it = screen.kitty_images.placements.iterator();
+    while (it.next()) |e| : (n += 1) buf[n] = screen.pages.pointFromPin(.screen, e.value_ptr.location.pin.*).?.screen.y;
+    std.mem.sort(u32, buf[0..n], {}, std.sort.asc(u32));
+    return buf[0..n];
+}
+
+test "kitty images in scrollback are replayed" {
+    const wraps = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz";
+    const tall = "\x1b_Ga=T,f=32,s=1,v=4,c=10,r=4,C=1,q=2;AAAAAAAAAACAgID/AAAAAA==\x1b\\\r\n";
+    const cases = [_][]const u8{
+        rule ++ lines50 ++ rule ++ "\r\n\r\n" ++ rule ++ rule ++ lines50 ++ rule ++ "$ ",
+        // Less scrollback than a screen, and only blank rows and images in it.
+        rule ++ "\r\n" ++ rule ++ "\r\na\r\nb\r\nc\r\nd\r\n",
+        // The last row of the scrollback, and one that reaches into the screen.
+        lines50 ++ rule ++ "a\r\nb\r\nc\r\nd",
+        lines50 ++ tall ++ "a\r\nb\r\nc\r\nd",
+        // In the middle of a line that wraps, and with the main screen hidden.
+        lines50 ++ wraps ++ "\x1b[2A" ++ rule ++ "\r\n\r\n" ++ lines50,
+        rule ++ lines50 ++ rule ++ "$ vim\r\n\x1b[?1049h\x1b[2J\x1b[Hvim",
+    };
+    for (cases) |input| for ([_]For{ .client, .handoff }) |for_| {
+        var src = try newTerm(20, 5, input);
+        defer src.deinit(testing.allocator);
+        const snap = try encode(testing.allocator, &src, for_);
+        defer testing.allocator.free(snap);
+        var dst = try newTerm(20, 5, snap);
+        defer dst.deinit(testing.allocator);
+        try expectSameScreen(&src, &dst);
+        var a: [8]u32 = undefined;
+        var b: [8]u32 = undefined;
+        const want = try imageRows(&src, &a);
+        try testing.expect(want.len > 0);
+        try testing.expectEqualSlices(u32, want, try imageRows(&dst, &b));
+        feed(&src, "\x1b[?1049l");
+        feed(&dst, "\x1b[?1049l");
+        try expectSameScreen(&src, &dst);
+    };
+}
+
+test "a client gets only the newest images in scrollback" {
+    // Three images of 480000 bytes: two fit.
+    const data: [640_000]u8 = comptime @splat('A');
+    const image = "\x1b_Ga=T,f=24,s=400,v=400,c=1,r=1,C=1;" ++ &data ++ "\x1b\\\r\n";
+    var src = try newTerm(20, 5, image ++ image ++ image ++ lines50);
+    defer src.deinit(testing.allocator);
+    var buf: [8]u32 = undefined;
+    var client = try replay(&src);
+    defer client.deinit(testing.allocator);
+    try testing.expectEqualSlices(u32, &.{ 1, 2 }, try imageRows(&client, &buf));
+    var den = try replayHandoff(&src);
+    defer den.deinit(testing.allocator);
+    try testing.expectEqualSlices(u32, &.{ 0, 1, 2 }, try imageRows(&den, &buf));
 }
 
 test "large images are sent in 4096-byte chunks" {
