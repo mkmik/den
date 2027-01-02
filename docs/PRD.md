@@ -244,6 +244,14 @@ terminal can play back: main-screen scrollback and screen first, then switch int
 alternate screen and draw it if it is active. A later version can send libghostty-vt's internal
 state directly to Ghostty-based clients, skipping the re-render.
 
+**Emoji widths.** den counts an emoji made of several code points (ZWJ, VS16) as one character
+two cells wide, as Ghostty and kitty do: mode 2027 is on unless the program turns it off. The
+snapshot starts by setting the mode to den's value, so a client whose terminal has it off by
+default, such as plain libghostty-vt, draws the same widths. A terminal reset (`ESC c`) puts a
+client back to its own default until the next snapshot, so a client built on libghostty-vt
+should make mode 2027 its default too. A terminal that knows no such mode and does not cluster
+can still draw these emoji wider than den counts them.
+
 **Falling behind.** Each client has a bounded send buffer. A client that falls too far behind
 gets its backlog dropped and a fresh snapshot at the current offset, rather than replaying
 minutes of output.

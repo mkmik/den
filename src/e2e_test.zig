@@ -392,6 +392,54 @@ test "den answers terminal queries and clients never see them" {
         try testing.expect(std.mem.indexOf(u8, shown.items, q) == null);
 }
 
+// Emoji made of several code points are one character two cells wide, as in
+// ghostty and kitty, in den's answers and for a client whose own terminal
+// does not do that unless told to (libghostty-vt's default).
+test "emoji made of several code points take two cells" {
+    var dir_buf: [64]u8 = undefined;
+    const runtime = try std.fmt.bufPrint(&dir_buf, "/tmp/den-test-w{d}", .{std.c.getpid()});
+    try sys.mkdirAll(runtime);
+    defer std.Io.Dir.cwd().deleteTree(testing.io, runtime) catch {};
+    const script =
+        \\ask() { stty -icanon -echo min 0 time 10; printf "$1" >/dev/tty
+        \\  r=$(dd bs=256 count=1 2>/dev/null)
+        \\  stty icanon echo; printf '%s' "$r" | tr -d '\033'; }
+        \\family='\r\360\237\221\251\342\200\215\360\237\221\251\342\200\215\360\237\221\247'
+        \\heart='\r\342\235\244\357\270\217'
+        \\printf '\033c'
+        \\echo " zwj=[$(ask "$family\033[6n")]"
+        \\echo " vs16=[$(ask "$heart\033[6n")]"
+        \\echo " mode=[$(ask '\033[?2027$p')]"
+        \\printf "$family"; printf 'end'
+        \\sleep 60
+    ;
+    try spawnDen(runtime, "emoji", &.{ "/bin/sh", "-c", script }, "0s");
+    const sock = try std.fmt.allocPrint(gpa, "{s}/den/test/emoji.sock", .{runtime});
+    defer gpa.free(sock);
+    defer if (sys.connectUnix(sock)) |fd| {
+        var k: Conn = .{ .fd = fd };
+        defer k.close();
+        k.send(.shutdown, &.{}) catch {};
+        while (true) _ = k.next() catch break;
+    } else |_| {};
+
+    // The cursor is in column 3 after each, and the mode is on, also after
+    // the terminal reset (ESC c) that the program starts with.
+    const h = try waitHistory(sock, "end");
+    defer gpa.free(h);
+    for ([_][]const u8{ "zwj=[[1;3R]", "vs16=[[2;3R]", "mode=[[?2027;1$y]" }) |want|
+        try testing.expect(std.mem.indexOf(u8, h, want) != null);
+
+    var conn = try Conn.open(sock);
+    defer conn.close();
+    try conn.attach(80, 24);
+    var term = try newTerm();
+    defer term.deinit(gpa);
+    try testing.expect(!term.modes.get(.grapheme_cluster));
+    try conn.until(&term, "\"phase\":\"Running\"");
+    try testing.expectEqual(5, term.screens.active.cursor.x); // family, "end"
+}
+
 // Programs report what they are doing with OSC 7501. den answers the
 // support query itself and keeps the records in status.programStatus, so
 // whoever reads the status sees them without attaching. Typing marks done

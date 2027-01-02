@@ -68,6 +68,10 @@ pub fn write(w: *Writer, term: *Terminal, for_: For) Writer.Error!void {
     term.modes.set(.wraparound, true);
     defer term.modes.set(.wraparound, autowrap);
 
+    // How many cells an emoji takes depends on this mode, so it has to come
+    // before any text. Always, as the formatter leaves out a mode that has den's
+    // default, which need not be the client's. Terminals without it ignore it.
+    try w.print("\x1b[?2027{c}", .{@as(u8, if (term.modes.get(.grapheme_cluster)) 'h' else 'l')});
     try writeColorOverrides(w, term);
 
     const primary = term.screens.get(.primary).?;
@@ -736,6 +740,41 @@ test "snapshots keep soft-wrapped lines whole" {
         defer testing.allocator.free(wide);
         try testing.expect(std.mem.indexOf(u8, wide, "abcdefghijklmno\nshort") != null);
     }
+}
+
+test "emoji take the same cells in a snapshot as in den" {
+    // Five families (ZWJ) or ten hearts (VS16), then a letter. With clustering
+    // on they fill 10 or 20 columns; off, other widths and so other wraps.
+    const family = "\u{1F469}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+    const heart = "\u{2764}\u{FE0F}";
+    const hearts = heart ++ heart ++ heart ++ heart ++ heart;
+    const emoji = family ++ family ++ family ++ family ++ family ++ "a\r\n" ++ hearts ++ hearts ++ "b\r\n";
+    const inputs = [_][]const u8{
+        emoji ++ lines50 ++ emoji ++ family, // in scrollback and on screen
+        emoji ++ "$ vim\r\n\x1b[?1049h\x1b[2J\x1b[H" ++ emoji ++ family, // on both screens
+    };
+    // Whatever the defaults on either side, and whatever the program chose.
+    for (inputs) |input| for ([_]For{ .client, .handoff }) |for_| for ([_]bool{ true, false }) |on| {
+        for ([_]bool{ true, false }) |src_default| for ([_]bool{ true, false }) |dst_default| {
+            var src = try newTerm(20, 10, "");
+            defer src.deinit(testing.allocator);
+            src.modes.setDefault(.grapheme_cluster, src_default);
+            feed(&src, if (on) "\x1b[?2027h" else "\x1b[?2027l");
+            feed(&src, input);
+            const snap = try encode(testing.allocator, &src, for_);
+            defer testing.allocator.free(snap);
+
+            var dst = try newTerm(20, 10, "");
+            defer dst.deinit(testing.allocator);
+            dst.modes.setDefault(.grapheme_cluster, dst_default);
+            feed(&dst, snap);
+            try testing.expectEqual(on, dst.modes.get(.grapheme_cluster));
+            try expectSameScreen(&src, &dst);
+            feed(&src, "\x1b[?1049l");
+            feed(&dst, "\x1b[?1049l");
+            try expectSameScreen(&src, &dst);
+        };
+    };
 }
 
 test "client snapshot leaves palette, tabstops and synchronized output out" {

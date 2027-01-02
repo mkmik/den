@@ -513,6 +513,11 @@ pub const Server = struct {
             .rows = s.size.rows,
             .max_scrollback_bytes = null,
             .max_scrollback_lines = s.den.spec.history.memoryLines,
+            // Emoji made of several code points take the cells they take in
+            // ghostty and kitty: one wide character, not one per code point.
+            // libghostty-vt leaves this (mode 2027) off. As the default, not
+            // just a value, so that it survives a terminal reset (ESC c).
+            .default_modes = .{ .grapheme_cluster = true },
         });
         // Programs ask the terminal questions (cursor position, colors,
         // device attributes) and wait for the answer. den answers all of
