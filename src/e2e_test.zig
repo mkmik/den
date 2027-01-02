@@ -392,6 +392,55 @@ test "den answers terminal queries and clients never see them" {
         try testing.expect(std.mem.indexOf(u8, shown.items, q) == null);
 }
 
+// The terminal den attach runs in is another den here, which answers graphics
+// commands like any Ghostty. The program must only hear the inner den.
+test "graphics commands get one answer with a terminal attached" {
+    var dir_buf: [64]u8 = undefined;
+    const runtime = try std.fmt.bufPrint(&dir_buf, "/tmp/den-test-g{d}", .{std.c.getpid()});
+    try sys.mkdirAll(runtime);
+    defer std.Io.Dir.cwd().deleteTree(testing.io, runtime) catch {};
+    // A query longer than 64 bytes (an 8x8 image), then an image.
+    const script =
+        \\ask() { stty -icanon -echo min 0 time 10; printf "$1" >/dev/tty
+        \\  r=$(dd bs=256 count=1 2>/dev/null)$(dd bs=256 count=1 2>/dev/null)
+        \\  stty icanon echo; printf '%s' "$r" | tr -d '\033'; }
+        \\echo ready; read x
+        \\a=AAAAAAAAAAAAAAAA; a=$a$a$a$a; a=$a$a$a$a
+        \\echo "query=[$(ask "\033_Ga=q,i=31,s=8,v=8,f=24;$a\033\\\\")]"
+        \\echo "image=[$(ask "\033_Ga=T,i=7,s=8,v=8,f=24;$a\033\\\\")]"
+        \\sleep 60
+    ;
+    try spawnDen(runtime, "inner", &.{ "/bin/sh", "-c", script }, "0s");
+    const inner = try std.fmt.allocPrint(gpa, "{s}/den/test/inner.sock", .{runtime});
+    defer gpa.free(inner);
+    defer shutdown(inner);
+    const rt = try std.fmt.allocPrint(gpa, "XDG_RUNTIME_DIR={s}", .{runtime});
+    defer gpa.free(rt);
+    const spec_path = try std.fmt.allocPrint(gpa, "{s}/inner.json", .{runtime});
+    defer gpa.free(spec_path);
+    try spawnDen(runtime, "outer", &.{ "/usr/bin/env", "-u", "DEN_SOCKET", rt, den_bin, "attach", "-f", spec_path }, "0s");
+    const outer = try std.fmt.allocPrint(gpa, "{s}/den/test/outer.sock", .{runtime});
+    defer gpa.free(outer);
+    defer shutdown(outer);
+    gpa.free(try waitHistory(outer, "ready")); // attached
+
+    var typist = try Conn.open(inner);
+    defer typist.close();
+    try typist.send(.input, &.{"go\r"});
+    const h = try waitHistory(inner, "image=[");
+    defer gpa.free(h);
+    try testing.expect(std.mem.indexOf(u8, h, "query=[_Gi=31;OK\\]") != null);
+    try testing.expect(std.mem.indexOf(u8, h, "image=[_Gi=7;OK\\]") != null);
+}
+
+/// Stop the den at `sock`, if it still runs, and wait until it is gone.
+fn shutdown(sock: []const u8) void {
+    var k: Conn = .{ .fd = sys.connectUnix(sock) catch return };
+    defer k.close();
+    k.send(.shutdown, &.{}) catch {};
+    while (true) _ = k.next() catch break;
+}
+
 // Emoji made of several code points are one character two cells wide, as in
 // ghostty and kitty, in den's answers and for a client whose own terminal
 // does not do that unless told to (libghostty-vt's default).

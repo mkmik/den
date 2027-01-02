@@ -24,6 +24,8 @@
 //!     output    d->c  u64 offset, PTY bytes starting at offset, minus
 //!                     terminal queries: den answers those itself, so the
 //!                     client's terminal must not see them (queries.zig).
+//!                     Kitty graphics commands have q=2 added, so that the
+//!                     client's terminal draws them without answering.
 //!                     The next frame's offset can be further than
 //!                     offset + bytes.
 //!     input     c->d  bytes to write to the PTY; from a read-write client
