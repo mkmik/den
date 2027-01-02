@@ -348,7 +348,7 @@ test "den answers terminal queries and clients never see them" {
         \\  stty icanon echo; printf '%s' "$r" | tr -d '\033'; }
         \\echo "alone=[$(ask '\033[6n\033]11;?\033\\')]"
         \\read x
-        \\echo "attached=[$(ask '\033[6n\033]11;?\033\\\033[16t')]"
+        \\echo "attached=[$(ask '\033[6n\033]11;?\033\\\033[16t\033]21;background=?;cursor=#010203\033\\')]"
         \\sleep 60
     ;
     try spawnDen(runtime, "asker", &.{ "/bin/sh", "-c", script }, "0s");
@@ -388,7 +388,11 @@ test "den answers terminal queries and clients never see them" {
     try testing.expect(std.mem.indexOf(u8, shown.items, "]11;rgb:1010/2020/3030") != null);
     try testing.expect(std.mem.indexOf(u8, shown.items, "[6;18;9t") != null);
     try testing.expect(std.mem.indexOf(u8, shown.items, "R]11;") != null); // cursor answered
-    for ([_][]const u8{ "\x1b[6n", "\x1b]11;?", "\x1b[16t" }) |q|
+    // One OSC 21 asked for a color and set another: den answered the first,
+    // the client only sees the second.
+    try testing.expect(std.mem.indexOf(u8, shown.items, "]21;background=rgb:10/20/30") != null);
+    try testing.expect(std.mem.indexOf(u8, shown.items, "\x1b]21;cursor=#010203\x1b\\") != null);
+    for ([_][]const u8{ "\x1b[6n", "\x1b]11;?", "\x1b[16t", "background=?" }) |q|
         try testing.expect(std.mem.indexOf(u8, shown.items, q) == null);
 }
 
